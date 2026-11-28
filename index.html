@@ -272,6 +272,7 @@ tr:hover td{background:var(--panel2);}
         <div class="ve-t"><i class="fas fa-building-shield"></i> ¿A qué EPS se va a radicar?</div>
         <select id="valEps"></select>
         <div class="ve-h" id="valEpsHint"></div>
+        <div class="ve-h" id="valEpsInfo" style="color:#7ee2a8"></div>
       </div>
       <div class="val-drop" id="valDrop">
         <i class="fas fa-cloud-arrow-up"></i>
@@ -515,7 +516,7 @@ tr:hover td{background:var(--panel2);}
   <iframe id="pdfFrame" title="PDF"></iframe>
 </div></div>
 <div class="toast" id="toast"></div>
-<div class="verbadge">ARCHIVO DIGITAL v3.6 · 🐉 RADICACIÓN POR EPS</div>
+<div class="verbadge">ARCHIVO DIGITAL v3.7 · 🐉 MUTUAL SER PRO</div>
 </body>
 <script>
 const { PDFDocument } = PDFLib;
@@ -1498,7 +1499,33 @@ function pintarEps(){
   }
   const c=epsConfig();
   const h=$('#valEpsHint'); if(h) h.innerHTML=c.hint;
+  if(typeof actualizarInfoEps==='function') actualizarInfoEps();
   const b=$('#valBtnZip'); if(b) b.innerHTML='<i class="fas fa-file-archive"></i> Descargar ZIP ('+c.carpetas+')';
+}
+/* ===== REGLA MUTUAL SER: todo "numAutorizacion" debe quedar en null ===== */
+const RE_NUMAUT=/"numAutorizacion"\s*:\s*("(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?)/gi;
+function contarNumAutorizacion(texto){
+  try{ const m=String(texto||'').match(RE_NUMAUT); return m?m.length:0; }catch(e){ return 0; }
+}
+function normalizarNumAutorizacion(texto){
+  let n=0;
+  const out=String(texto||'').replace(RE_NUMAUT,(m,p1)=>{ n++; return '"numAutorizacion": null'; });
+  return {texto:out,cambios:n};
+}
+function actualizarInfoEps(){
+  const info=$('#valEpsInfo'); if(!info) return;
+  if(epsActual()!=='MUTUALSER'){ info.innerHTML=''; return; }
+  let n=0,arch=0;
+  try{
+    (VAL&&VAL.archivos?VAL.archivos:[]).forEach(a=>{
+      if(a.ext!=='json')return;
+      const c=contarNumAutorizacion(a.texto);
+      if(c){ n+=c; arch++; }
+    });
+  }catch(e){}
+  info.innerHTML = n
+    ? '🔧 Se cambiarán <b>'+n+'</b> "numAutorizacion" a <b>null</b> en '+arch+' JSON al descargar.'
+    : '🔧 Todos los <b>numAutorizacion</b> del JSON se cambiarán a <b>null</b> automáticamente.';
 }
 function valAbrir(cuenta){
   VAL={cuenta:cuenta,archivos:[],porFactura:{},fase1ok:false,fase2ok:false};
@@ -1542,6 +1569,7 @@ function valValidar(){
   const f2=valFase2(porFactura);
   VAL.fase1ok=f1; VAL.fase2ok=f2;
   const ok=f1&&f2; $('#valBtnZip').disabled=!ok;
+  if(typeof actualizarInfoEps==='function') actualizarInfoEps();
   $('#valEstado').innerHTML=ok?'<span style="color:#7ee2a8">✔ Todo validado. Ya puedes descargar el ZIP.</span>':'<span style="color:#ffb4b4">Corrige los puntos marcados en rojo para habilitar la descarga.</span>';
 }
 function valFase1(cuenta,porFactura,sinNumero){
@@ -1622,7 +1650,7 @@ async function valTraerSoportes(num,lote,root){
 /* ====== MUTUAL SER: MINISTERIO / FE / JSON / SOPORTES ====== */
 async function valZipMutualSer(zip,facturas,lotes,nit,root,est){
   const fMin=zip.folder('MINISTERIO'), fFe=zip.folder('FE'), fJson=zip.folder('JSON'), fSop=zip.folder('SOPORTES');
-  let nXml=0, nPdf=0, sinFev=0, sinSop=0, sinCarpeta=0, fallos=0;
+  let nXml=0, nPdf=0, sinFev=0, sinSop=0, sinCarpeta=0, fallos=0, nNull=0;
   for(let i=0;i<facturas.length;i++){
     const n=facturas[i];
     const lote=(lotes.length===facturas.length)?lotes[i]:(lotes[i]||n);
@@ -1630,10 +1658,12 @@ async function valZipMutualSer(zip,facturas,lotes,nit,root,est){
     await new Promise(r=>setTimeout(r,0));
     const g=VAL.porFactura[n];
     const base='FEV_'+nit+'_'+n;
+    /* MUTUAL SER exige "numAutorizacion": null en todos los servicios */
+    const jn=normalizarNumAutorizacion(g.json.texto); nNull+=jn.cambios;
     /* 1) MINISTERIO: una carpeta por factura con el .json y el .xml */
-    const dm=fMin.folder(String(n)); dm.file(base+'.json',g.json.texto); dm.file(base+'.xml',g.xml.texto); nXml++;
+    const dm=fMin.folder(String(n)); dm.file(base+'.json',jn.texto); dm.file(base+'.xml',g.xml.texto); nXml++;
     /* 2) JSON: todos los .json juntos */
-    fJson.file(base+'.json',g.json.texto);
+    fJson.file(base+'.json',jn.texto);
     /* 3) traer soportes de Drive */
     const sop=await valTraerSoportes(n,lote,root);
     if(!sop.encontrada){ sinCarpeta++; }
@@ -1651,7 +1681,7 @@ async function valZipMutualSer(zip,facturas,lotes,nit,root,est){
     if(!otros.length) sinSop++;
     fSop.file(nit+'_'+n+'.zip', await zs.generateAsync({type:'uint8array'}));
   }
-  return {nXml:nXml,nPdf:nPdf,sinFev:sinFev,sinSop:sinSop,sinCarpeta:sinCarpeta,fallos:fallos};
+  return {nXml:nXml,nPdf:nPdf,sinFev:sinFev,sinSop:sinSop,sinCarpeta:sinCarpeta,fallos:fallos,nNull:nNull};
 }
 async function valDescargarZip(){
   if(!VAL||!VAL.fase1ok||!VAL.fase2ok){toast('⚠️ Aún hay validaciones pendientes.');return;}
@@ -1669,6 +1699,7 @@ async function valDescargarZip(){
     if(eps==='MUTUALSER'){
       const r=await valZipMutualSer(zip,facturas,lotes,nit,root,est);
       nXml=r.nXml; nPdf=r.nPdf; fallos=r.fallos;
+      if(r.nNull) toast('🔧 numAutorizacion → null en '+r.nNull+' servicio(s).');
       if(r.sinCarpeta) toast('⚠️ '+r.sinCarpeta+' factura(s) sin carpeta en Drive: revisa que estén subidos.');
       if(r.sinFev) setTimeout(()=>toast('⚠️ '+r.sinFev+' factura(s) sin PDF FEV: el ZIP de FE quedó solo con el XML.'),1600);
       if(r.sinSop) setTimeout(()=>toast('⚠️ '+r.sinSop+' factura(s) sin soportes PDF en Drive.'),3000);
