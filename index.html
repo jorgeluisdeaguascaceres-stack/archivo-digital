@@ -392,7 +392,7 @@ tr:hover td{background:var(--panel2);}
           <label class="btn btn-ghost" id="lblCCExcel" style="cursor:pointer;margin:0">📄 Cuenta de cobro por Excel<input type="file" id="ccExcel" accept=".xlsx,.xls" style="display:none"></label>
           <span class="badge" id="selCount">0 seleccionados</span>
         </div>
-        <div class="hint" id="hintBusq3" style="margin:2px 0 2px">Marca las casillas de la columna ☑️ para elegir varias carpetas y crear <b>una</b> cuenta de cobro con todas. La plantilla es una sola columna llamada <b>LOTE</b>. <b>Obligatorio:</b> cada lote debe tener <b>CRC, PDE, HAU, HEV y HAM</b>; si le falta alguno, no se crea la cuenta.</div>
+        <div class="hint" id="hintBusq3" style="margin:2px 0 2px">Marca las casillas de la columna ☑️ para elegir varias carpetas y crear <b>una</b> cuenta de cobro con todas. La plantilla es una sola columna llamada <b>LOTE</b>. <b>Obligatorio:</b> cada lote debe tener <b>FEV, CRC, PDE, HAU, HEV y HAM</b>; si le falta alguno, no se crea la cuenta.</div>
         </div>
         <div id="tablaBusqueda"></div>
       </div>
@@ -516,7 +516,7 @@ tr:hover td{background:var(--panel2);}
   <iframe id="pdfFrame" title="PDF"></iframe>
 </div></div>
 <div class="toast" id="toast"></div>
-<div class="verbadge">ARCHIVO DIGITAL v3.8 · 🐉 MUTUAL SER PRO</div>
+<div class="verbadge">ARCHIVO DIGITAL v3.9 · 🐉 FEV OBLIGATORIA</div>
 </body>
 <script>
 const { PDFDocument } = PDFLib;
@@ -1012,8 +1012,8 @@ function updateSelCount(){
 window.updateSelCount=updateSelCount;
 /* ================= CANDADO SAYAYIN: DOCUMENTOS OBLIGATORIOS =================
    Para poder crear una cuenta de cobro, cada lote debe tener al menos:
-   CRC, PDE, HAU, HEV y HAM. Si le falta alguno, NO se crea la cuenta. */
-const DOCS_OBLIGATORIOS=['CRC','PDE','HAU','HEV','HAM'];
+   FEV, CRC, PDE, HAU, HEV y HAM. Si le falta alguno, NO se crea la cuenta. */
+const DOCS_OBLIGATORIOS=['FEV','CRC','PDE','HAU','HEV','HAM'];
 function lotesGuardados(){ try{return JSON.parse(localStorage.getItem(LS_LOTES)||'[]');}catch(e){return [];} }
 function _normLote(v){ return String(v==null?'':v).trim().toUpperCase(); }
 function tiposDeLote(lote){
