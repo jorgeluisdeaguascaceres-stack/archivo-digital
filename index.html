@@ -516,7 +516,7 @@ tr:hover td{background:var(--panel2);}
   <iframe id="pdfFrame" title="PDF"></iframe>
 </div></div>
 <div class="toast" id="toast"></div>
-<div class="verbadge">ARCHIVO DIGITAL v3.7 · 🐉 MUTUAL SER PRO</div>
+<div class="verbadge">ARCHIVO DIGITAL v3.8 · 🐉 MUTUAL SER PRO</div>
 </body>
 <script>
 const { PDFDocument } = PDFLib;
@@ -1674,7 +1674,6 @@ async function valZipMutualSer(zip,facturas,lotes,nit,root,est){
     zf.file(base+'.xml',g.xml.texto);
     if(fev){ zf.file(base+'.pdf',fev.bytes); nPdf++; } else { sinFev++; }
     fFe.file(nit+'_'+n+'.zip', await zf.generateAsync({type:'uint8array'}));
-    if(fev){ fFe.file(base+'.pdf',fev.bytes); fFe.file(base+'.xml',g.xml.texto); }
     /* 5) SOPORTES: un ZIP por factura con los soportes (sin la FEV) */
     const zs=new JSZip();
     otros.forEach(f=>{ zs.file(f.name,f.bytes); nPdf++; });
