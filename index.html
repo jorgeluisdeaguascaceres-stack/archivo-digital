@@ -76,6 +76,7 @@ body{background:var(--bg);color:var(--txt);font-size:14px;}
 @media(max-width:520px){.docs-grid{grid-template-columns:repeat(2,1fr);}}
 .doc-card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px;display:flex;flex-direction:column;}
 .doc-head{display:flex;align-items:center;gap:5px;margin-bottom:7px;}
+.doc-desc{font-size:8.6px;line-height:1.35;letter-spacing:.25px;color:var(--muted);text-transform:uppercase;margin:-4px 0 6px;opacity:.85;}
 .pdf-ic{width:20px;height:24px;border-radius:4px;background:#c0392b;display:flex;align-items:center;justify-content:center;font-size:7px;font-weight:800;color:#fff;}
 .doc-head b{font-size:13px;letter-spacing:.3px;}
 .drop{border:2px dashed var(--line);border-radius:8px;padding:8px 4px;text-align:center;color:var(--muted);font-size:9px;cursor:pointer;transition:.15s;min-height:54px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;}
@@ -516,21 +517,21 @@ tr:hover td{background:var(--panel2);}
   <iframe id="pdfFrame" title="PDF"></iframe>
 </div></div>
 <div class="toast" id="toast"></div>
-<div class="verbadge">ARCHIVO DIGITAL v3.9 · 🐉 FEV OBLIGATORIA</div>
+<div class="verbadge">ARCHIVO DIGITAL v4.0 · 🐉 TARJETAS INFO</div>
 </body>
 <script>
 const { PDFDocument } = PDFLib;
 const DOC_TYPES = [
-  { id:'FEV' },
-  { id:'CRC' },
-  { id:'PDE' },
-  { id:'HAU' },
-  { id:'TAP' },
-  { id:'HEV' },
-  { id:'HAM' },
-  { id:'PDX' },
-  { id:'OPF' },
-  { id:'EPI' }
+  { id:'FEV', desc:'Factura' },
+  { id:'CRC', desc:'Firma de atención · Documento · ADRES' },
+  { id:'PDE', desc:'Autorización' },
+  { id:'HAU', desc:'Admisión' },
+  { id:'TAP', desc:'Remisión · Recibido · Autorización · Resolución' },
+  { id:'HEV', desc:'Historia clínica · Evoluciones' },
+  { id:'HAM', desc:'Hoja de aplicación de medicamento' },
+  { id:'PDX', desc:'Laboratorios · Ecografía · Radiografía' },
+  { id:'OPF', desc:'Orden médica' },
+  { id:'EPI', desc:'Epicrisis' }
 ];
 /* Migración RED -> PDX en lo YA guardado (localStorage): solo renombra,
    conserva cada documento. Corre una vez al cargar la app. */
@@ -612,6 +613,7 @@ function buildCards(){
     card.className='doc-card';
     card.innerHTML=`
       <div class="doc-head"><span class="pdf-ic">PDF</span><b>${d.id}</b></div>
+      ${d.desc?`<div class="doc-desc">${d.desc}</div>`:''}
       <div class="drop" data-tipo="${d.id}">
         <span class="big">⬆️</span>
         <span>PDF: soltar o clic</span>
