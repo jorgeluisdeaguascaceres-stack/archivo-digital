@@ -517,7 +517,7 @@ tr:hover td{background:var(--panel2);}
   <iframe id="pdfFrame" title="PDF"></iframe>
 </div></div>
 <div class="toast" id="toast"></div>
-<div class="verbadge">ARCHIVO DIGITAL v4.0 · 🐉 TARJETAS INFO</div>
+<div class="verbadge">ARCHIVO DIGITAL v4.1 · ⚡ SUPER SAYAYIN 3</div>
 </body>
 <script>
 const { PDFDocument } = PDFLib;
@@ -600,7 +600,7 @@ $$('.side-item').forEach(it=>it.addEventListener('click',()=>{
   it.classList.add('active');
   $$('.view').forEach(v=>v.classList.remove('active'));
   $('#view-'+it.dataset.view).classList.add('active');
-  if(it.dataset.view==='busqueda'){ renderBusqueda(); if(driveOn) sincronizarBusquedaConDrive(); }
+  if(it.dataset.view==='busqueda'){ renderBusqueda(); if(driveOn) sincronizarBusquedaConDrive().catch(()=>{}); }
   if(it.dataset.view==='cuentas') renderCuentas();
   if(it.dataset.view==='configuraciones'){ renderUsuarios(); renderIps(); }
 }));
@@ -706,6 +706,7 @@ async function guardarDoc(tipo){
       if(modo==='cancelar'){toast('⏹️ Cancelado.');return;}
       await uploadPdfCached(lote,nombre,bytes,lf,modo);
       markCardSaved(tipo,nombre);
+      registrarLote(nit,lote,[{tipo:tipo,nombre:nombre}]);
       await refrescarEstadoDesdeDrive(lote);
       toast('☁️ '+nombre+' guardado en Drive ('+(modo==='anexar'?'anexado al existente':modo==='reemplazar'?'reemplazado':'nuevo')+').');
     }else{
@@ -802,6 +803,7 @@ $('#btnLimpiarTodo').addEventListener('click',()=>{
 /* ---------- UNIR PDFs ---------- */
 async function mergeSlot(tipo){
   const files=slots[tipo];
+  if(files.length===1) return new Uint8Array(await files[0].arrayBuffer());
   const out=await PDFDocument.create();
   for(const f of files){
     const bytes=await f.arrayBuffer();
@@ -833,12 +835,20 @@ $('#btnGuardarLote').addEventListener('click',async()=>{
       /* Guardado masivo = SOLO los documentos que AÚN NO están en Drive.
          Los que ya están guardados se OMITEN (no se re-suben ni se pregunta nada). */
       const nuevos=[], yaGuardados=[];
+      const files=await ssListFiles("trashed=false and '"+lf+"' in parents");
+      const names=new Set(files.map(f=>f.name));
       for(const g of generados){
-        const existe=await findFile(g.nombre,lf);
-        if(existe){ yaGuardados.push(g); } else { nuevos.push(g); }
+        if(names.has(g.nombre)){ yaGuardados.push(g); } else { nuevos.push(g); }
       }
       let n=0;
-      for(const g of nuevos){ await uploadPdfCached(lote,g.nombre,pdfMap[g.nombre],lf,'crear'); markCardSaved(g.tipo,g.nombre); n++; }
+      const fallos=[];
+      await ssPool(nuevos,3,async g=>{
+        try{
+          await uploadPdfCached(lote,g.nombre,pdfMap[g.nombre],lf,'crear');
+          markCardSaved(g.tipo,g.nombre); registrarLote(nit,lote,[g]); n++;
+        }catch(e){fallos.push(g.tipo+': '+e.message);}
+      });
+      if(fallos.length) throw new Error('Se guardaron '+n+' documento(s). Pendientes: '+fallos.join(' · '));
       /* los que ya estaban guardados también quedan en verde */
       yaGuardados.forEach(g=>markCardSaved(g.tipo,g.nombre));
       await refrescarEstadoDesdeDrive(lote);
@@ -921,9 +931,10 @@ $('#buscaGlobal').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDe
 (function(){const b=$('#btnSincroDrive'); if(b) b.addEventListener('click',async()=>{
   if(!driveOn){toast('⚠️ Conéctate a Google Drive para actualizar.');return;}
   toast('☁️ Revisando Google Drive...');
-  await sincronizarBusquedaConDrive(true);
+  await sincronizarBusquedaConDrive(true).catch(()=>{});
 });})();
 function renderBusqueda(){
+  const selected=new Set(Array.from(document.querySelectorAll('#tablaBusqueda .chk-lote:checked')).map(c=>c.value));
   const q=($('#buscaGlobal')?.value||'').trim().toLowerCase();
   let data=JSON.parse(localStorage.getItem(LS_LOTES)||'[]');
   /* Ocultar (NO borrar) las carpetas/lotes que YA están en una cuenta de cobro */
@@ -962,6 +973,7 @@ function renderBusqueda(){
   const _full=(typeof puedeBusqCompleta==='function')&&puedeBusqCompleta();
   const _thChk=_full?'<th style="text-align:center"><input type="checkbox" id="chkAll" style="width:16px;height:16px;accent-color:var(--cyan)"></th>':'<th></th>';
   cont.innerHTML=nota+`<table><thead><tr>${_thChk}<th>Lote</th><th>NIT</th><th>Estado</th><th>Documentos (✓ cargado / ⏳ pendiente)</th><th>Fecha</th><th>Acción</th></tr></thead><tbody>${rows}</tbody></table>`;
+  document.querySelectorAll('#tablaBusqueda .chk-lote').forEach(c=>{c.checked=selected.has(c.value);});
   const chkAll=$('#chkAll');
   if(chkAll) chkAll.addEventListener('change',()=>{document.querySelectorAll('#tablaBusqueda .chk-lote').forEach(c=>c.checked=chkAll.checked);updateSelCount();});
   document.querySelectorAll('#tablaBusqueda .chk-lote').forEach(c=>c.addEventListener('change',updateSelCount));
@@ -2099,11 +2111,25 @@ async function validToken(){
 }
 async function driveFetch(url,opts){
   const t=await validToken();
-  opts=opts||{}; opts.headers=opts.headers||{};
-  opts.headers['Authorization']='Bearer '+t;
-  const r=await fetch(url,opts);
-  if(!r.ok){const txt=await r.text();throw new Error('Drive '+r.status+': '+txt.slice(0,140));}
-  return r;
+  opts=Object.assign({},opts||{});
+  opts.headers=Object.assign({},opts.headers||{}, {Authorization:'Bearer '+t});
+  const read=!opts.method || opts.method==='GET';
+  for(let attempt=0; ;attempt++){
+    const controller=new AbortController();
+    const timeout=setTimeout(()=>controller.abort(),read?25000:180000);
+    let r;
+    try{r=await fetch(url,Object.assign({},opts,{signal:controller.signal,cache:'no-store'}));}
+    finally{clearTimeout(timeout);}
+    if(r.ok) return r;
+    if(read && attempt<2 && (r.status===429 || r.status>=500)){
+      await new Promise(resolve=>setTimeout(resolve,1000*Math.pow(2,attempt)));
+      continue;
+    }
+    const txt=await r.text();
+    const error=new Error('Drive '+r.status+': '+txt.slice(0,140)); error.status=r.status;
+    if(r.status===401) gTokenExp=0;
+    throw error;
+  }
 }
 async function findFolder(name,parent){
   let q="mimeType='application/vnd.google-apps.folder' and trashed=false and name='"+String(name).replace(/'/g,"\\'")+"'";
@@ -2122,7 +2148,16 @@ async function ensureFolder(name,parent){
   if(!id)id=await createFolder(name,parent);
   return id;
 }
+let _ssRoot=null, _ssRootAt=0, _ssRootPromise=null;
 async function ensureFevRoot(){
+  const saved=localStorage.getItem(LS_FEVID);
+  if(saved && saved===_ssRoot && Date.now()-_ssRootAt<60000) return saved;
+  if(_ssRootPromise) return _ssRootPromise;
+  _ssRootPromise=_ensureFevRootOriginal();
+  try{const id=await _ssRootPromise; _ssRoot=id; _ssRootAt=Date.now(); return id;}
+  finally{_ssRootPromise=null;}
+}
+async function _ensureFevRootOriginal(){
   let id=localStorage.getItem(LS_FEVID);
   if(id){
     try{const r=await driveFetch('https://www.googleapis.com/drive/v3/files/'+id+'?fields=id,trashed');const j=await r.json();if(j.id&&!j.trashed)return id;}catch(e){}
@@ -2250,19 +2285,23 @@ async function uploadPdfCached(lote,name,bytes,parent,modo){
         const viejo=await descargarPdf(fid);
         const unido=await unirDosPdf(viejo,bytes);
         await replaceMedia(fid,new Blob([unido],{type:'application/pdf'}));
-      }catch(e){ await replaceMedia(fid,blob); }
+      }catch(e){ throw new Error('No se pudo anexar: el PDF anterior se conservó. '+e.message); }
     }else{ await replaceMedia(fid,blob); }
   }else{
     fid=await createPdf(name,blob,parent);
   }
-  store[lote].files[name]=fid; saveDriveIdStore(store);
+  const current=driveIdStore();
+  current[lote]=current[lote]||{folderId:parent,files:{}};
+  current[lote].files=current[lote].files||{};
+  current[lote].files[name]=fid; saveDriveIdStore(current);
   await dedupeFile(name,parent,fid);
   return fid;
 }
 /* Pregunta ANEXAR / REEMPLAZAR si algún nombre ya existe en la carpeta del lote */
 async function pedirModoSiExiste(parent,nombres){
-  const existentes=[];
-  for(const n of nombres){ const id=await findFile(n,parent); if(id) existentes.push(n); }
+  const files=await ssListFiles("trashed=false and '"+parent+"' in parents");
+  const names=new Set(files.map(f=>f.name));
+  const existentes=nombres.filter(n=>names.has(n));
   if(!existentes.length) return 'crear';
   return await uiConfirm({
     title:'⚠️ Este documento ya está en Drive',
@@ -2275,7 +2314,7 @@ async function pedirModoSiExiste(parent,nombres){
   });
 }
 /* Consulta Drive y muestra en las tarjetas lo que el lote YA tiene cargado */
-async function refrescarEstadoDesdeDrive(lote){
+async function refrescarEstadoDesdeDrive(lote,silencioso){
   if(!driveOn) return;
   const nit=$('#cfgNit').value.trim();
   try{
@@ -2283,14 +2322,14 @@ async function refrescarEstadoDesdeDrive(lote){
     const folderId=await findFolder(String(lote),root);
     const enDrive={};
     if(folderId){
-      const r=await driveFetch('https://www.googleapis.com/drive/v3/files?q='+encodeURIComponent("trashed=false and '"+folderId+"' in parents")+'&fields=files(id,name)&spaces=drive&includeItemsFromAllDrives=true&supportsAllDrives=true');
-      const j=await r.json();
-      for(const f of (j.files||[])){
+      const files=await ssListFiles("trashed=false and '"+folderId+"' in parents");
+      for(const f of files){
         const nn=String(f.name).replace(/^RED(?=[_\-\. ])/i,'PDX');
         if(nn!==f.name){ try{ await driveFetch('https://www.googleapis.com/drive/v3/files/'+f.id+'?fields=id',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:nn})}); f.name=nn; }catch(e){} }
         enDrive[f.name]=f.id;
       }
     }
+    if(String($('#cfgLote').value).trim()!==String(lote)) return;
     let cuenta=0;
     DOC_TYPES.forEach(d=>{
       const nombre=d.id+sep()+nit+sep()+String(lote)+'.pdf';
@@ -2302,8 +2341,8 @@ async function refrescarEstadoDesdeDrive(lote){
     });
     const sb=$('#statusbar');
     if(sb) sb.innerHTML='Lote <b>'+lote+'</b>: <b>'+cuenta+' de '+DOC_TYPES.length+'</b> documentos ya están en Google Drive.';
-    toast('☁️ Consultado en Drive: '+cuenta+' de '+DOC_TYPES.length+' documentos ya cargados.');
-  }catch(e){toast('❌ No se pudo consultar Drive: '+e.message);}
+    if(!silencioso) toast('☁️ Consultado en Drive: '+cuenta+' de '+DOC_TYPES.length+' documentos ya cargados.');
+  }catch(e){if(!silencioso) toast('❌ No se pudo consultar Drive: '+e.message);}
 }
 /* Recorre Google Drive, AGREGA al listado las carpetas que existan en Drive
    y no estén en la lista, y marca como ✓ cargado lo que ya esté en Drive
@@ -2325,63 +2364,152 @@ async function _carpetasPorNIT(nit){
   }
   return res;
 }
-async function sincronizarBusquedaConDrive(forzar){
-  if(!driveOn){ toast('☁️ Primero conecta Google Drive en este equipo.'); return; }
+/* SUPER SAYAYIN 3: paginación, consultas paralelas limitadas y cambios incrementales. */
+async function ssPool(items,limit,fn){
+  let index=0;
+  await Promise.all(Array.from({length:Math.min(limit,items.length)},async()=>{
+    while(index<items.length){const i=index++; await fn(items[i],i);}
+  }));
+}
+async function ssListFiles(q){
+  let token='', files=[];
+  do{
+    const params=new URLSearchParams({q,fields:'nextPageToken,files(id,name,mimeType,parents,trashed)',pageSize:'1000',spaces:'drive',includeItemsFromAllDrives:'true',supportsAllDrives:'true'});
+    if(token) params.set('pageToken',token);
+    const r=await driveFetch('https://www.googleapis.com/drive/v3/files?'+params);
+    const j=await r.json(); files.push(...(j.files||[])); token=j.nextPageToken||'';
+  }while(token);
+  return files;
+}
+let _ssChangeToken=null, _ssKnown=new Map(), _ssInitialized=false, _ssLastFull=0;
+let _ssAutoBusy=false, _ssDelay=3000, _ssTimer=null;
+function ssMergeFolder(carp,files){
+  const data=JSON.parse(localStorage.getItem(LS_LOTES)||'[]');
+  const store=driveIdStore();
+  const old=Object.keys(store).find(k=>store[k].folderId===carp.id);
+  let lote=data.find(l=>String(l.lote)===String(carp.name));
+  if(!lote && old) lote=data.find(l=>String(l.lote)===old);
+  const nit=String($('#cfgNit').value||'').trim();
+  if(!lote){lote={nit,lote:carp.name,docs:[],fecha:new Date().toLocaleString('es-CO')}; data.unshift(lote);}
+  lote.lote=carp.name;
+  const docs=[];
+  for(const d of DOC_TYPES){
+    const f=files.find(f=>String(f.name).toUpperCase().startsWith((d.id+sep()).toUpperCase()));
+    if(f){docs.push({tipo:d.id,nombre:f.name});const parts=f.name.split(sep()); if(parts.length>=3) lote.nit=parts[1];}
+  }
+  lote.docs=docs;
+  if(!lote.nit) lote.nit=nit;
+  if(old && old!==carp.name) delete store[old];
+  store[carp.name]={folderId:carp.id,files:Object.fromEntries(files.map(f=>[f.name,f.id]))};
+  saveDriveIdStore(store);
+  localStorage.setItem(LS_LOTES,JSON.stringify(data));
+  _ssKnown.set(carp.id,carp);
+}
+async function ssReadFolder(carp){
+  const files=await ssListFiles("trashed=false and '"+carp.id+"' in parents");
+  for(const f of files){
+    const nn=String(f.name).replace(/^RED(?=[_\-\. ])/i,'PDX');
+    if(nn!==f.name){
+      await driveFetch('https://www.googleapis.com/drive/v3/files/'+f.id+'?fields=id',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:nn})});
+      f.name=nn;
+    }
+  }
+  ssMergeFolder(carp,files);
+}
+async function ssStartToken(){
+  const r=await driveFetch('https://www.googleapis.com/drive/v3/changes/startPageToken?supportsAllDrives=true');
+  return (await r.json()).startPageToken;
+}
+async function sincronizarBusquedaConDrive(forzar,silencioso){
+  if(!driveOn){if(!silencioso) toast('☁️ Primero conecta Google Drive en este equipo.');return;}
   if(_sincroEnCurso) return;
   _sincroEnCurso=true;
-  if(forzar){ try{ localStorage.removeItem(LS_FEVID); }catch(e){} }
-  let root;
-  try{ root=await ensureFevRoot(); }catch(e){ _sincroEnCurso=false; toast('❌ No se pudo abrir la carpeta de Drive: '+(e.message||e)); return; }
-  let data=JSON.parse(localStorage.getItem(LS_LOTES)||'[]');
-  const SEP=String(sep()||'_');
-  const NIT=String(($('#cfgNit')&&$('#cfgNit').value)||'').trim();
-  let cambios=false, nuevas=0, total=0;
   try{
-    const rf=await driveFetch('https://www.googleapis.com/drive/v3/files?q='+encodeURIComponent("trashed=false and mimeType='application/vnd.google-apps.folder' and '"+root+"' in parents")+'&fields=files(id,name)&spaces=drive&includeItemsFromAllDrives=true&supportsAllDrives=true&pageSize=1000');
-    const jf=await rf.json();
-    let carpetas=jf.files||[];
-    /* Si la carpeta elegida está vacía, buscamos las carpetas de lotes en todo el Drive */
-    if(!carpetas.length) carpetas=await _carpetasPorNIT(NIT);
-    total=carpetas.length;
-    for(const carp of carpetas){
-      /* archivos dentro de la carpeta */
-      let enDrive=[];
+    const root=await ensureFevRoot();
+    // Tomar cursor ANTES del inventario para no perder escrituras concurrentes.
+    let cursor=null;
+    try{cursor=await ssStartToken();}catch(e){}
+    let folders=await ssListFiles("trashed=false and mimeType='application/vnd.google-apps.folder' and '"+root+"' in parents");
+    if(!folders.length) folders=await _carpetasPorNIT(String($('#cfgNit').value||'').trim());
+    const failures=[];
+    let lastRender=0;
+    await ssPool(folders,5,async carp=>{
       try{
-        const r=await driveFetch('https://www.googleapis.com/drive/v3/files?q='+encodeURIComponent("trashed=false and '"+carp.id+"' in parents")+'&fields=files(id,name)&spaces=drive&includeItemsFromAllDrives=true&supportsAllDrives=true');
-        const j=await r.json();
-        const files=(j.files||[]);
-        /* MIGRAR RED -> PDX en Drive: solo renombra el archivo, el PDF se conserva */
-        for(const f of files){
-          const nn=String(f.name).replace(/^RED(?=[_\-\. ])/i,'PDX');
-          if(nn!==f.name){ try{ await driveFetch('https://www.googleapis.com/drive/v3/files/'+f.id+'?fields=id',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:nn})}); f.name=nn; }catch(e){} }
-        }
-        enDrive=files.map(f=>f.name);
-      }catch(e){}
-      /* NIT detectado del nombre TIPO_NIT_LOTE.pdf */
-      let nitDet='';
-      for(const nm of enDrive){ const p=String(nm).replace(/\.pdf$/i,'').split(SEP); if(p.length>=3){ nitDet=p[1]; break; } }
-      let lote=data.find(l=>String(l.lote)===String(carp.name));
-      if(!lote){ lote={nit:nitDet||NIT,lote:carp.name,docs:[],fecha:new Date().toLocaleString('es-CO')}; data.unshift(lote); cambios=true; nuevas++; }
-      if(!lote.nit && (nitDet||NIT)){ lote.nit=nitDet||NIT; cambios=true; }
-      lote.docs=lote.docs||[];
-      const have=new Set(lote.docs.map(d=>d.tipo));
-      DOC_TYPES.forEach(d=>{
-        const encontrado=enDrive.find(n=>String(n).toUpperCase().startsWith((d.id+SEP).toUpperCase()));
-        if(encontrado && !have.has(d.id)){ lote.docs.push({tipo:d.id,nombre:encontrado}); have.add(d.id); cambios=true; }
-      });
-    }
-  }catch(e){ }
-  if(cambios){ localStorage.setItem(LS_LOTES,JSON.stringify(data)); }
-  renderBusqueda(); actualizarTotal();
-  if(total===0) toast('⚠️ Drive respondió, pero no se encontró ninguna carpeta de lote. Revisa que el correo conectado sea '+ADMIN_EMAIL+' y que las carpetas estén en ese Drive.');
-  else if(cambios) toast('☁️ Lista actualizada desde Drive: '+total+' carpeta(s) revisadas'+(nuevas?(' · '+nuevas+' nueva(s)'):'')+'.');
-  else toast('☁️ Al día: '+total+' carpeta(s) revisadas, nada nuevo.');
-  _sincroEnCurso=false;
+        await ssReadFolder(carp);
+        if(Date.now()-lastRender>1000){lastRender=Date.now();renderBusqueda();actualizarTotal();}
+      }catch(e){failures.push(carp.name);}
+    });
+    renderBusqueda(); actualizarTotal();
+    const selectedLot=$('#cfgLote').value.trim();
+    if(selectedLot && folders.some(f=>String(f.name)===selectedLot)) await refrescarEstadoDesdeDrive(selectedLot,true);
+    if(failures.length) throw new Error('No se pudieron consultar '+failures.length+' carpeta(s). Pulsa Actualizar para reintentar.');
+    _ssChangeToken=cursor; _ssInitialized=true; _ssLastFull=Date.now();
+    if(!silencioso) toast(folders.length?'⚡ Al día: '+folders.length+' carpeta(s) revisadas.':'⚠️ No se encontraron carpetas en el Drive conectado.');
+  }catch(e){if(!silencioso) toast('❌ No se pudo actualizar: '+e.message);throw e;}
+  finally{_sincroEnCurso=false;}
 }
+async function ssChanges(){
+  const root=await ensureFevRoot();
+  let token=_ssChangeToken, nextCursor=token;
+  const dirty=new Map(), deleted=new Set();
+  do{
+    const params=new URLSearchParams({pageToken:token,pageSize:'1000',spaces:'drive',includeItemsFromAllDrives:'true',supportsAllDrives:'true',fields:'nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,mimeType,parents,trashed))'});
+    const r=await driveFetch('https://www.googleapis.com/drive/v3/changes?'+params);
+    const j=await r.json();
+    for(const c of j.changes||[]){
+      const f=c.file;
+      if(c.removed || (f&&f.trashed)){
+        if(_ssKnown.has(c.fileId)) deleted.add(c.fileId);
+        const ids=driveIdStore();
+        for(const k of Object.keys(ids)) if(Object.values(ids[k].files||{}).includes(c.fileId) && _ssKnown.has(ids[k].folderId)) dirty.set(ids[k].folderId,_ssKnown.get(ids[k].folderId));
+        continue;
+      }
+      if(!f) continue;
+      if(f.mimeType==='application/vnd.google-apps.folder' && ((f.parents||[]).includes(root)||_ssKnown.has(f.id))) dirty.set(f.id,f);
+      for(const parent of f.parents||[]) if(_ssKnown.has(parent)) dirty.set(parent,_ssKnown.get(parent));
+    }
+    token=j.nextPageToken||''; nextCursor=j.newStartPageToken||nextCursor;
+  }while(token);
+  for(const id of deleted){
+    dirty.delete(id);
+    const folder=_ssKnown.get(id); _ssKnown.delete(id);
+    const data=JSON.parse(localStorage.getItem(LS_LOTES)||'[]').filter(l=>String(l.lote)!==String(folder.name));
+    localStorage.setItem(LS_LOTES,JSON.stringify(data));
+    const ids=driveIdStore(); for(const k of Object.keys(ids)) if(ids[k].folderId===id) delete ids[k]; saveDriveIdStore(ids);
+  }
+  await ssPool(Array.from(dirty.values()),5,ssReadFolder);
+  _ssChangeToken=nextCursor;
+  if(dirty.size||deleted.size){
+    renderBusqueda(); actualizarTotal();
+    const lote=$('#cfgLote').value.trim();
+    if(lote && Array.from(dirty.values()).some(f=>String(f.name)===lote)) await refrescarEstadoDesdeDrive(lote,true);
+  }
+}
+function ssSchedule(ms){clearTimeout(_ssTimer);_ssTimer=setTimeout(ssAuto,ms);}
+async function ssAuto(){
+  if(_ssAutoBusy){ssSchedule(3000);return;}
+  // Nunca abrir ventanas de Google sin un clic del usuario.
+  if(document.hidden || !currentUser || !driveOn || !gToken || Date.now()>=gTokenExp){ssSchedule(3000);return;}
+  if(_sincroEnCurso){ssSchedule(3000);return;}
+  _ssAutoBusy=true;
+  try{
+    if(!_ssInitialized || !_ssChangeToken || Date.now()-_ssLastFull>600000) await sincronizarBusquedaConDrive(false,true);
+    else{_sincroEnCurso=true;try{await ssChanges();}finally{_sincroEnCurso=false;}}
+    _ssDelay=3000;
+  }catch(e){
+    if(e.status===410){_ssChangeToken=null;_ssInitialized=false;}
+    _ssDelay=Math.min(60000,Math.max(6000,_ssDelay*2));
+  }finally{_ssAutoBusy=false;ssSchedule(document.hidden?15000:_ssDelay);}
+}
+window.addEventListener('focus',()=>ssSchedule(100));
+document.addEventListener('visibilitychange',()=>{if(!document.hidden) ssSchedule(100);});
+window.addEventListener('online',()=>ssSchedule(100));
+ssSchedule(3000);
+
 async function subirLoteADrive(pdfMap,lote){
   const loteFolder=await ensureLoteFolder(lote);
   let n=0;
-  for(const nombre in pdfMap){await uploadPdfCached(lote,nombre,pdfMap[nombre],loteFolder);n++;}
+  await ssPool(Object.keys(pdfMap),3,async nombre=>{await uploadPdfCached(lote,nombre,pdfMap[nombre],loteFolder);n++;});
   return n;
 }
 
@@ -2470,7 +2598,7 @@ async function crearCarpetasEnLote(lista){
       const sb=$('#statusbar');
       if(sb) sb.innerHTML='✅ Carpetas en lote: <b>'+r.creadas.length+' creada(s)</b> · '+r.existentes.length+' ya existían'+(r.errores.length?(' · '+r.errores.length+' con problema'):'')+'.';
       toast('✅ '+r.creadas.length+' carpeta(s) creada(s)'+(r.existentes.length?(' · '+r.existentes.length+' ya existían'):'')+(r.errores.length?(' · '+r.errores.length+' con problema'):'')+'.');
-      try{ sincronizarBusquedaConDrive(); }catch(e){}
+      sincronizarBusquedaConDrive().catch(()=>{});
       if(r.errores.length){
         await uiAlert('Algunas carpetas no se pudieron crear','<div style="text-align:left;max-height:260px;overflow:auto">'+r.errores.map(e=>'• '+e).join('<br>')+'</div>');
       }
