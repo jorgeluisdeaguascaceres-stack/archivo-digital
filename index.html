@@ -1123,42 +1123,148 @@ if($('#ccExcel')) $('#ccExcel').addEventListener('change',async function(){
 
 /* ---------- RENOMBRAR CARPETA (lote) ---------- */
 function reemplazarLoteEnNombre(nombre,oldLote,newLote){
-  const esc=String(oldLote).replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-  const re=new RegExp(esc+'(\\.pdf)$','i');
-  return re.test(nombre)?nombre.replace(re,newLote+'$1'):nombre;
+  const text=String(nombre),old=String(oldLote);
+  if(!/\.pdf$/i.test(text)) return text;
+  const base=text.slice(0,-4);
+  if(!base.endsWith(old)) return text;
+  const prefix=base.slice(0,-old.length);
+  if(prefix && !/[_\-.\s]$/.test(prefix)) return text;
+  return prefix+String(newLote)+text.slice(-4);
 }
-function actualizarRegistroRename(oldName,newName){
-  let data=JSON.parse(localStorage.getItem(LS_LOTES)||'[]');
+function actualizarRegistroRename(oldName,newName,res){
+  const data=JSON.parse(localStorage.getItem(LS_LOTES)||'[]');
   data.forEach(l=>{
     if(String(l.lote)===String(oldName)){
       l.lote=newName;
-      if(Array.isArray(l.docs)) l.docs.forEach(d=>{ if(d.nombre) d.nombre=reemplazarLoteEnNombre(d.nombre,oldName,newName); });
+      if(Array.isArray(l.docs)) l.docs.forEach(d=>{if(d.nombre)d.nombre=reemplazarLoteEnNombre(d.nombre,oldName,newName);});
     }
   });
   localStorage.setItem(LS_LOTES,JSON.stringify(data));
-  try{const store=driveIdStore(); if(store[oldName]){ store[newName]=store[oldName]; delete store[oldName]; saveDriveIdStore(store); }}catch(e){}
+  const store=driveIdStore();
+  if(res&&res.folderId) store[newName]={folderId:res.folderId,files:Object.fromEntries(res.files.map(f=>[f.name,f.id]))};
+  else if(store[oldName]){
+    store[newName]=store[oldName];
+    store[newName].files=Object.fromEntries(Object.entries(store[newName].files||{}).map(([n,id])=>[reemplazarLoteEnNombre(n,oldName,newName),id]));
+  }
+  delete store[oldName];saveDriveIdStore(store);
+  if(res){
+    _ssKnown.set(res.folderId,res.carpeta);
+    _adCarpetas.delete(res.folderId);_adCarpetas.set(res.folderId,{carp:res.carpeta,files:res.files});
+  }
+  const cuentas=JSON.parse(localStorage.getItem(LS_CC)||'[]');
+  cuentas.forEach(c=>{
+    if(Array.isArray(c.lotes)) c.lotes=c.lotes.map(x=>String(x)===oldName?newName:x);
+    if(c.lote)c.lote=String(c.lote).split(/([,;])/).map(x=>x.trim()===oldName?x.replace(oldName,newName):x).join('');
+  });
+  localStorage.setItem(LS_CC,JSON.stringify(cuentas));
+  if($('#cfgLote').value.trim()===oldName){
+    $('#cfgLote').value=newName;_adConsulta++;
+    _adEstado={clave:adClave(newName,$('#cfgNit').value),docs:res?adDocs(res.files,newName,$('#cfgNit').value):[],verificado:!!res};adPintarEstado();
+  }
 }
-async function renombrarCarpetaDrive(oldName,newName){
-  const root=await ensureFevRoot();
-  const folderId=await findFolder(String(oldName),root);
-  if(!folderId) return {ok:false,msg:'No se encontró la carpeta "'+oldName+'" en Drive.'};
-  const existeNueva=await findFolder(String(newName),root);
-  if(existeNueva && existeNueva!==folderId) return {ok:false,msg:'Ya existe una carpeta "'+newName+'" en Drive.'};
-  await driveFetch('https://www.googleapis.com/drive/v3/files/'+folderId+'?fields=id',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:String(newName)})});
+/* Renombrado seguro: conserva IDs y contenido; solo modifica nombres. */
+let _adRenombreActivo=0;
+let _adRenombrePorLote=new Set();
+async function adPausaRenombre(){
+  _adRenombreActivo++;
+  clearTimeout(_ssTimer);
   try{
-    const r=await driveFetch('https://www.googleapis.com/drive/v3/files?q='+encodeURIComponent("trashed=false and '"+folderId+"' in parents")+'&fields=files(id,name)&spaces=drive&includeItemsFromAllDrives=true&supportsAllDrives=true');
-    const j=await r.json();
-    if(j.files){for(const f of j.files){const nn=reemplazarLoteEnNombre(f.name,oldName,newName); if(nn!==f.name){try{await driveFetch('https://www.googleapis.com/drive/v3/files/'+f.id+'?fields=id',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:nn})});}catch(e){}}}}
-  }catch(e){}
-  return {ok:true};
+    const limite=Date.now()+90000;
+    while(_sincroEnCurso || _ssAutoBusy){
+      if(Date.now()>limite) throw new Error('Hay una actualizacion de Drive en curso. Espera y reintenta.');
+      await new Promise(r=>setTimeout(r,100));
+    }
+  }catch(e){_adRenombreActivo--;throw e;}
+}
+function adFinRenombre(){
+  _adRenombreActivo=Math.max(0,_adRenombreActivo-1);
+  if(!_adRenombreActivo){_ssInitialized=false;_ssChangeToken=null;ssSchedule(3000);}
+}
+async function adMetaCarpeta(id){
+  const r=await driveFetch('https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(id)+'?fields=id,name,mimeType,parents,trashed&supportsAllDrives=true');
+  const f=await r.json();
+  return !f.trashed && f.mimeType==='application/vnd.google-apps.folder'?f:null;
+}
+async function adResolverRenombre(oldName,newName){
+  const cache=driveIdStore()[oldName];
+  if(cache && cache.folderId){
+    try{
+      const f=await adMetaCarpeta(cache.folderId);
+      if(f && (f.name===oldName || f.name===newName)) return f;
+    }catch(e){if(e.status!==404 && e.status!==410) throw e;}
+  }
+  const root=await ensureFevRoot();
+  const q="trashed=false and mimeType='application/vnd.google-apps.folder' and name='"+adEscapeDrive(oldName)+"'";
+  const candidates=await ssListFiles(q);
+  if(candidates.length===1) return candidates[0];
+  const registro=lotesGuardados().find(x=>String(x.lote).trim()===oldName);
+  const nit=(registro&&registro.nit)||$('#cfgNit').value.trim();
+  const compatibles=[];
+  await ssPool(candidates,3,async f=>{
+    const files=await ssListFiles("trashed=false and '"+adEscapeDrive(f.id)+"' in parents");
+    if(adDocs(files,oldName,nit).length) compatibles.push(f);
+  });
+  if(compatibles.length===1) return compatibles[0];
+  if(candidates.length>1) throw new Error('Hay varias carpetas llamadas "'+oldName+'". No se modificaron: identifica la correcta con Actualizar con Drive.');
+  throw new Error('No se encontro la carpeta "'+oldName+'" en el Drive conectado. No se cambio el registro local.');
+}
+async function adCambiarNombre(id,name){
+  const r=await driveFetch('https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(id)+'?fields=id,name&supportsAllDrives=true',{
+    method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:String(name)})
+  });
+  const j=await r.json();
+  if(j.id!==id || j.name!==String(name)) throw new Error('Drive no confirmo el nombre "'+name+'".');
+}
+
+async function renombrarCarpetaDrive(oldName,newName){
+  const carpeta=await adResolverRenombre(oldName,newName);
+  const meta=await adMetaCarpeta(carpeta.id);
+  if(!meta) throw new Error('La carpeta ya no esta disponible.');
+  if(meta.name!==oldName && meta.name!==newName) throw new Error('La carpeta cambio de nombre en otro equipo. Actualiza y reintenta.');
+  const q="trashed=false and mimeType='application/vnd.google-apps.folder' and name='"+adEscapeDrive(newName)+"'";
+  const destinos=await ssListFiles(q);
+  const padres=meta.parents||[];
+  if(destinos.some(f=>f.id!==meta.id && (f.parents||[]).some(p=>padres.includes(p))))
+    throw new Error('Ya existe una carpeta "'+newName+'" en la misma ubicacion. No se fusiono ni borro nada.');
+  const files=await ssListFiles("trashed=false and '"+adEscapeDrive(meta.id)+"' in parents");
+  const cambios=files.map(f=>({id:f.id,antes:f.name,despues:reemplazarLoteEnNombre(f.name,oldName,newName)})).filter(f=>f.antes!==f.despues);
+  for(const c of cambios){
+    if(files.some(f=>f.id!==c.id && f.name===c.despues)) throw new Error('Ya existe "'+c.despues+'". Se conservaron todos los archivos sin cambios.');
+  }
+  const intentados=[],errores=[];
+  await ssPool(cambios,3,async c=>{
+    intentados.push(c);
+    try{await adCambiarNombre(c.id,c.despues);}catch(e){errores.push(c.antes+': '+e.message);}
+  });
+  let carpetaIntentada=false;
+  if(!errores.length && meta.name!==newName){
+    carpetaIntentada=true;
+    try{await adCambiarNombre(meta.id,newName);}catch(e){errores.push('Carpeta: '+e.message);}
+  }
+  if(errores.length){
+    const pendientes=[];
+    // Revertir tambien intentos inciertos: el servidor pudo aplicar un PATCH antes de un corte de red.
+    await ssPool(intentados,3,async c=>{try{await adCambiarNombre(c.id,c.antes);}catch(e){pendientes.push(c.antes);}});
+    if(carpetaIntentada) try{await adCambiarNombre(meta.id,meta.name);}catch(e){pendientes.push('carpeta '+meta.name);}
+    throw new Error(errores.join(' · ')+(pendientes.length?' · Reversion no confirmada: '+pendientes.join(', ')+'. Revisa Drive antes de reintentar.':' · Se restauraron los nombres anteriores.'));
+  }
+  const actualizados=files.map(f=>Object.assign({},f,{name:reemplazarLoteEnNombre(f.name,oldName,newName)}));
+  return {ok:true,folderId:meta.id,files:actualizados,carpeta:Object.assign({},meta,{name:newName}),pdfs:cambios.length};
 }
 async function renameLote(oldName,newName){
-  oldName=String(oldName).trim(); newName=String(newName).trim();
-  if(!newName) return {ok:false,msg:'El nuevo nombre está vacío.'};
-  if(oldName===newName) return {ok:false,msg:'El nombre es el mismo.'};
-  if(driveOn){ const res=await renombrarCarpetaDrive(oldName,newName); if(!res.ok) return res; }
-  actualizarRegistroRename(oldName,newName);
-  return {ok:true};
+  oldName=String(oldName).trim();newName=String(newName).trim();
+  if(!oldName||!newName)return {ok:false,msg:'Falta el nombre actual o nuevo.'};
+  if(oldName===newName)return {ok:false,msg:'El nombre es el mismo.'};
+  if(!driveOn)return {ok:false,msg:'Conecta Google Drive. No se renombra solo en este equipo.'};
+  if(_adRenombrePorLote.has(oldName)) return {ok:false,msg:'Este lote ya se esta renombrando.'};
+  _adRenombrePorLote.add(oldName);
+  let pausa=false;
+  try{
+    await adPausaRenombre();pausa=true;
+    const res=await renombrarCarpetaDrive(oldName,newName);
+    actualizarRegistroRename(oldName,newName,res);
+    return res;
+  }finally{_adRenombrePorLote.delete(oldName);if(pausa)adFinRenombre();}
 }
 window.renombrarLoteUI=async function(oldName){
   const nuevo=await uiPrompt({title:'✏️ Renombrar carpeta del lote',msg:'Nombre actual: <b>'+oldName+'</b><br>Escribe el nombre nuevo (se cambiará también en Google Drive):',value:oldName});
@@ -1185,7 +1291,7 @@ function wireRenombreMasivo(){
       const buf=await file.arrayBuffer();
       const wb=XLSX.read(buf,{type:'array'});
       const ws=wb.Sheets[wb.SheetNames[0]];
-      const filas=XLSX.utils.sheet_to_json(ws,{header:1,raw:false});
+      const filas=XLSX.utils.sheet_to_json(ws,{header:1,raw:true,defval:''});
       const pares=[];
       filas.forEach((row,i)=>{
         const a=(row[0]!=null?String(row[0]).trim():'');
@@ -1195,13 +1301,27 @@ function wireRenombreMasivo(){
         pares.push({a,b});
       });
       if(!pares.length){toast('⚠️ El Excel no tiene filas válidas (A = actual, B = nuevo).');return;}
+      const origenes=new Map(),destinos=new Set();
+      for(const p of pares){
+        if(origenes.has(p.a)||destinos.has(p.b)) throw new Error('El Excel repite un nombre actual o nuevo. Corrige la fila '+p.a+' → '+p.b+'. No se cambio nada.');
+        origenes.set(p.a,p.b);destinos.add(p.b);
+      }
+      if(pares.some(p=>p.a!==p.b && origenes.has(p.b))) throw new Error('El Excel contiene nombres encadenados o intercambiados. Separa esos cambios antes de continuar.');
       const seguir=await uiConfirm({title:'Cambio masivo de nombres',msg:'Se van a renombrar <b>'+pares.length+'</b> carpeta(s) en Google Drive (y sus PDF).<br><br>¿Continuar?',buttons:[{text:'Sí, renombrar',value:true,cls:'btn-green'},{text:'Cancelar',value:false,cls:'btn-ghost'}]});
       if(!seguir) return;
       let ok=0,fail=0,detalle=[];
-      for(const p of pares){ try{const r=await renameLote(p.a,p.b); if(r.ok)ok++; else{fail++;detalle.push(p.a+' → '+r.msg);}}catch(e){fail++;detalle.push(p.a+' → '+e.message);} }
+      await adPausaRenombre();
+      try{
+        let terminadas=0;
+        await ssPool(pares,3,async p=>{
+          try{const r=await renameLote(p.a,p.b);if(r.ok)ok++;else{fail++;detalle.push(p.a+' → '+r.msg);}}
+          catch(e){fail++;detalle.push(p.a+' → '+e.message);}
+          terminadas++;toast('⏳ Cambio masivo: '+terminadas+' de '+pares.length+' · '+ok+' confirmados en Drive.');
+        });
+      }finally{adFinRenombre();}
       renderBusqueda();actualizarTotal();
       toast('✅ Masivo: '+ok+' renombrada(s)'+(fail?(' · '+fail+' con problema'):'')+'.');
-      if(fail) uiAlert('Algunas no se renombraron','<div style="text-align:left">'+detalle.join('<br>')+'</div>');
+      if(fail) uiAlert('Algunas no se renombraron','<div style="text-align:left">'+detalle.map(x=>valEsc(x)).join('<br>')+'</div>');
     }catch(e){toast('❌ No se pudo leer el Excel: '+e.message);}
   });
   if(btnP) btnP.addEventListener('click',function(e){
@@ -2497,7 +2617,7 @@ async function ssStartToken(){
 }
 async function sincronizarBusquedaConDrive(forzar,silencioso){
   if(!driveOn){if(!silencioso) toast('☁️ Primero conecta Google Drive en este equipo.');return;}
-  if(_sincroEnCurso) return;
+  if(_sincroEnCurso || _adRenombreActivo) return;
   _sincroEnCurso=true;
   try{
     const root=await ensureFevRoot();
@@ -2563,6 +2683,7 @@ async function ssChanges(){
 }
 function ssSchedule(ms){clearTimeout(_ssTimer);_ssTimer=setTimeout(ssAuto,ms);}
 async function ssAuto(){
+  if(_adRenombreActivo){ssSchedule(3000);return;}
   if(_ssAutoBusy){ssSchedule(3000);return;}
   // Nunca abrir ventanas de Google sin un clic del usuario.
   if(document.hidden || !currentUser || !driveOn || !gToken || Date.now()>=gTokenExp){ssSchedule(3000);return;}
