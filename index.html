@@ -1548,20 +1548,14 @@ window.ccDescargarZip=async function(id){
   const lotes=ccLotesDe(c); if(!lotes.length){toast('⚠️ La cuenta no tiene lotes/facturas.');return;}
   toast('⏳ Armando el ZIP de la cuenta '+c.num+'...');
   try{
-    const root=await ensureFevRoot();
     const zip=new JSZip();
     const base=zip.folder('Cuenta_'+String(c.num).replace(/[^\w.-]/g,'_'));
     let total=0;
     for(const lote of lotes){
       const sub=base.folder(String(lote).replace(/[^\w.-]/g,'_'));
-      const folderId=await findFolder(String(lote),root);
-      if(!folderId){ sub.file('_SIN_CARPETA_EN_DRIVE.txt','No se encontró la carpeta "'+lote+'" en Google Drive.'); continue; }
-      const r=await driveFetch('https://www.googleapis.com/drive/v3/files?q='+encodeURIComponent("trashed=false and '"+folderId+"' in parents")+'&fields=files(id,name,mimeType)&spaces=drive&includeItemsFromAllDrives=true&supportsAllDrives=true');
-      const j=await r.json();
-      for(const f of (j.files||[])){
-        if(f.mimeType && f.mimeType.indexOf('folder')>=0) continue;
-        try{ const bytes=await descargarPdf(f.id); sub.file(f.name,bytes); total++; }catch(e){}
-      }
+      const sop=await valTraerSoportes(lote,null,null);
+      if(sop.error||!sop.files.length)throw new Error(sop.error||('Sin PDF para '+lote));
+      for(const f of sop.files){sub.file(f.name,f.bytes);total++;}
     }
     const blob=await zip.generateAsync({type:'blob'});
     const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='Cuenta_'+String(c.num)+'.zip'; a.click();
@@ -1784,22 +1778,57 @@ function valFase2(porFactura){
   });
   return okTotal;
 }
-/* Baja de Drive los PDF de la carpeta de una factura (o del lote, por posición) */
+/* Descargas: solo lectura; resolver por identidad, nunca por posicion de otra factura. */
+async function adSoportesDeNombre(nombre,nit){
+  nombre=String(nombre||'').trim();
+  const carpetas=new Map();
+  const cache=driveIdStore()[nombre];
+  if(cache&&cache.folderId){
+    try{
+      const meta=await adMetaCarpeta(cache.folderId);
+      if(meta && String(meta.name).trim()===nombre) carpetas.set(meta.id,meta);
+    }catch(e){if(e.status!==404&&e.status!==410)throw e;}
+  }
+  const q="trashed=false and mimeType='application/vnd.google-apps.folder' and name='"+adEscapeDrive(nombre)+"'";
+  for(const f of await ssListFiles(q))carpetas.set(f.id,f);
+  const validas=[];
+  await ssPool(Array.from(carpetas.values()),3,async carpeta=>{
+    const files=(await ssListFiles("trashed=false and '"+adEscapeDrive(carpeta.id)+"' in parents")).filter(f=>/\.pdf$/i.test(f.name) && f.mimeType!=='application/vnd.google-apps.folder');
+    // Nombres normalizados de otra factura no se aceptan aunque esten en esta carpeta.
+    const propios=files.filter(f=>{
+      const m=String(f.name).match(/^([A-Z]{3})[_\-.\s]+(\d+)[_\-.\s]+(.+)\.pdf$/i);
+      if(!m || !DOC_TYPES.some(d=>d.id===m[1].toUpperCase()||m[1].toUpperCase()==='RED'))return true;
+      return String(m[3]).trim()===nombre && (!nit||m[2]===String(nit).trim());
+    });
+    if(propios.length) validas.push({carpeta,files:propios});
+  });
+  if(validas.length>1)throw new Error('Varias carpetas con PDF para '+nombre+'. No se eligio una al azar. Revisa Drive.');
+  return validas[0]||null;
+}
+
+/* Baja PDF por el nombre exacto de factura, desde cualquier ubicacion de Drive. */
 async function valTraerSoportes(num,lote,root){
   const res={files:[],encontrada:false,error:null};
-  if(!root) return res;
+  if(!driveOn){res.error='Conecta Google Drive antes de descargar los soportes.';return res;}
+  const nit=$('#cfgNit').value.trim();
   try{
-    let folderId=await findFolder(String(num),root);
-    if(!folderId && lote && String(lote)!==String(num)) folderId=await findFolder(String(lote),root);
-    if(!folderId) return res;
+    let elegido=await adSoportesDeNombre(num,nit);
+    // Respaldo para admisiones numericas antiguas, no para otra factura HLNG.
+    if(!elegido && lote && String(lote)!==String(num) && /^\d+$/.test(String(lote).trim()))
+      elegido=await adSoportesDeNombre(lote,nit);
+    if(!elegido){res.error='No se encontraron PDF de soporte para '+num+' en el Drive conectado.';return res;}
     res.encontrada=true;
-    const r=await driveFetch('https://www.googleapis.com/drive/v3/files?q='+encodeURIComponent("trashed=false and '"+folderId+"' in parents")+'&fields=files(id,name,mimeType)&spaces=drive&includeItemsFromAllDrives=true&supportsAllDrives=true');
-    const j=await r.json();
-    for(const f of (j.files||[])){
-      if(f.mimeType&&f.mimeType.indexOf('folder')>=0) continue;
-      try{ const bytes=await descargarPdf(f.id); res.files.push({name:f.name,bytes:bytes}); }catch(e){}
+    const nombres=new Set(),fallos=[];
+    for(const f of elegido.files){
+      if(nombres.has(f.name))throw new Error('Nombre PDF duplicado: '+f.name+'. No se sobrescribio en el ZIP.');
+      nombres.add(f.name);
     }
-  }catch(e){ res.error=e.message; }
+    await ssPool(elegido.files,3,async f=>{
+      try{const bytes=await descargarPdf(f.id);if(!bytes||!bytes.length)throw new Error('archivo vacio');res.files.push({name:f.name,bytes});}
+      catch(e){fallos.push(f.name+': '+e.message);}
+    });
+    if(fallos.length)res.error='PDF no descargados: '+fallos.join(' · ');
+  }catch(e){res.error=e.message;}
   return res;
 }
 /* ====== MUTUAL SER: MINISTERIO / FE / JSON / SOPORTES ====== */
@@ -1820,10 +1849,12 @@ async function valZipMutualSer(zip,facturas,lotes,nit,root,est){
     /* 2) JSON: todos los .json juntos */
     fJson.file(base+'.json',jn.texto);
     /* 3) traer soportes de Drive */
-    const sop=await valTraerSoportes(n,lote,root);
+    const sop=await valTraerSoportes(n,null,root);
+    if(sop.error||!sop.files.length)throw new Error(sop.error||('Sin PDF para '+n));
     if(!sop.encontrada){ sinCarpeta++; }
     const fev=sop.files.find(f=>/^FEV[_\-. ]/i.test(f.name))||null;
     const otros=sop.files.filter(f=>!/^FEV[_\-. ]/i.test(f.name));
+    if(!fev||!otros.length)throw new Error('Factura '+n+': falta '+(!fev?'PDF FEV':'PDF de soportes')+'. No se genero un ZIP incompleto.');
     /* 4) FE: un ZIP por factura con el PDF de la factura + el XML */
     const zf=new JSZip();
     zf.file(base+'.xml',g.xml.texto);
@@ -1847,7 +1878,7 @@ async function valDescargarZip(){
   const bz=$('#valBtnZip'); const est=$('#valEstado'); const t0=bz.innerHTML;
   bz.disabled=true; bz.innerHTML='<i class="fas fa-spinner fa-spin"></i> Preparando…';
   const zip=new JSZip();
-  let root=null; if(driveOn){ try{root=await ensureFevRoot();}catch(e){root=null;} }
+  const root=null; // La descarga busca por identidad y solo lee Drive.
   let nXml=0,nPdf=0,fallos=0;
   try{
     if(eps==='MUTUALSER'){
@@ -1867,16 +1898,9 @@ async function valDescargarZip(){
         const g=VAL.porFactura[n];
         const base='FEV_'+nit+'_'+n; const sx=fXML.folder(n); sx.file(base+'.json',g.json.texto); sx.file(base+'.xml',g.xml.texto); nXml++;
         const ss=fSOP.folder(n);
-        if(root){
-          try{
-            let folderId=await findFolder(String(n),root); if(!folderId&&lote&&lote!==n)folderId=await findFolder(String(lote),root);
-            if(folderId){
-              const r=await driveFetch('https://www.googleapis.com/drive/v3/files?q='+encodeURIComponent("trashed=false and '"+folderId+"' in parents")+'&fields=files(id,name,mimeType)&spaces=drive&includeItemsFromAllDrives=true&supportsAllDrives=true'); const j=await r.json();
-              for(const f of (j.files||[])){ if(f.mimeType&&f.mimeType.indexOf('folder')>=0)continue; try{const bytes=await descargarPdf(f.id); ss.file(f.name,bytes); nPdf++;}catch(e){fallos++;} }
-            } else { ss.file('_SIN_CARPETA_EN_DRIVE.txt','No se encontró en Google Drive la carpeta de la factura "'+n+'" ni la del lote "'+lote+'".'); }
-          }catch(e){fallos++;}
-        }
-        else { ss.file('_SIN_DRIVE.txt','Conéctate a Google Drive para incluir los PDF de soporte de esta factura.'); }
+        const sop=await valTraerSoportes(n,null,root);
+        if(sop.error||!sop.files.length)throw new Error(sop.error||('Sin PDF para '+n));
+        for(const f of sop.files){ss.file(f.name,f.bytes);nPdf++;}
       }
     }
     est.innerHTML='<span style="color:#9fd3f0">Generando ZIP… unos segundos.</span>';
