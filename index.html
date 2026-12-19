@@ -1937,18 +1937,62 @@ const SECCIONES={documentos:'Documentos',busqueda:'Búsqueda',cuentas:'Cuentas d
 function getUsers(){return JSON.parse(localStorage.getItem(LS_USERS)||'[]');}
 function saveUsers(u){localStorage.setItem(LS_USERS,JSON.stringify(u));}
 
-function doLogin(){
+/* En un enlace publico (http/https) SIEMPRE decide el servidor: no hay modo
+   local, no hay "primera vez", no hay usuario maestro inventado en el equipo.
+   El acceso local queda solo para abrir el archivo directamente (file://) en
+   el PC del administrador. */
+function esEnlacePublico(){
+  return (location.protocol==='http:' || location.protocol==='https:') &&
+         !/^(localhost|127\.0\.0\.1|\[::1\])$/i.test(location.hostname);
+}
+function accesoLocalPermitido(){ return !esEnlacePublico(); }
+
+async function doLogin(){
+  if(_robotListo){ try{ await _robotListo; }catch(e){} }
   const u=$('#loginUser').value.trim(), p=$('#loginPass').value;
+  if(!u || !p){ $('#loginErr').textContent='Escribe tu usuario y tu contraseña.'; return; }
   let found=null;
-  if(u.toUpperCase()===MASTER.user && p===MASTER.pass){found={...MASTER};}
-  else{const m=getUsers().find(x=>x.user.toUpperCase()===u.toUpperCase() && x.pass===p);if(m)found={...m,master:false};}
-  if(!found){$('#loginErr').textContent='Usuario o contraseña incorrectos.';return;}
+  /* Sin servidor y en un enlace publico: NO se entra. Nada de modo local. */
+  if(!ROBOT.on && esEnlacePublico()){
+    $('#loginErr').textContent='Sin conexión con el servidor. Este sistema solo se entra por el enlace oficial, con usuario y contraseña. Revisa tu internet y recarga la página.';
+    return;
+  }
+  /* Acceso local (solo si el archivo se abre directamente en el PC): se usa la
+     lista de ese equipo, sin tocar el servidor. */
+  if(!ROBOT.on){
+    if(u.toUpperCase()===MASTER.user && p===MASTER.pass){found={...MASTER};}
+    else{const m=getUsers().find(x=>x.user.toUpperCase()===u.toUpperCase() && x.pass===p);if(m)found={...m,master:false};}
+    if(!found){$('#loginErr').textContent='Usuario o contraseña incorrectos.';return;}
+  }
+  /* Enlace publico: la clave la valida SIEMPRE el servidor. */
+  if(ROBOT.on){
+    try{
+      const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',body:JSON.stringify({user:u,pass:p})});
+      const j=await r.json().catch(function(){return {};});
+      if(!r.ok || !j.ok){
+        $('#loginErr').textContent=(j&&j.error)?j.error:'El servidor no autorizó el ingreso.';
+        return;
+      }
+      /* El servidor manda el usuario y sus permisos reales: asi un equipo nuevo
+         entra solo con usuario y clave, sin tener que traer nada a mano. */
+      if(!j || !Array.isArray(j.perms)){
+        $('#loginErr').textContent='El servidor no confirmó el acceso. Intenta otra vez.';
+        return;
+      }
+      found={user:String(j.usuario||u).toUpperCase(),perms:j.perms.slice(),master:(j.rol==='MAESTRO'),busqCompleta:!!j.busqCompleta};
+    }catch(e){
+      $('#loginErr').textContent='No se pudo hablar con el servidor. Revisa la conexion e intenta otra vez.';
+      return;
+    }
+  }
+  if(!found){ $('#loginErr').textContent='Usuario o contraseña incorrectos.'; return; }
   currentUser=found;
   localStorage.setItem('archivo_digital_sesion',JSON.stringify({user:found.user,perms:found.perms,master:!!found.master,busqCompleta:!!found.busqCompleta}));
   $('#loginErr').textContent='';$('#loginPass').value='';
   $('#loginScreen').style.display='none';
   $('#app').style.display='block';
   aplicarSesion();
+  if(esModoRobot()){ fetchEmail().then(function(){updateDriveUI();}).catch(function(){}); }
 }
 function aplicarSesion(){
   $('#curUserName').textContent=currentUser.user.toUpperCase();
@@ -1987,6 +2031,7 @@ $('#loginUser').addEventListener('keydown',e=>{if(e.key==='Enter')doLogin();});
   }catch(e){ uiAlert('⚠️ No se pudo','No se pudo conectar con Google Drive: '+e.message); }
 });})();
 $('#btnLogout').addEventListener('click',()=>{
+  try{ fetch('/api/logout',{method:'POST',credentials:'same-origin'}); }catch(e){}
   localStorage.removeItem('archivo_digital_sesion');
   currentUser=null;$('#app').style.display='none';
   $('#loginScreen').style.display='flex';
@@ -2160,6 +2205,54 @@ function renderIps(){
   const c=$('#btnIpsCancelar'); if(c)c.addEventListener('click',ipsLimpiarForm);
 })();
 
+/* ================= MODO SERVIDOR (link publico) =================
+   Cuando la app se abre desde la direccion del servidor, el robot hace el
+   trabajo con Google Drive. Asi ningun equipo tiene que iniciar sesion con
+   Gmail y todos ven lo mismo. Si el servidor no responde o no tiene Drive,
+   la app sigue funcionando como siempre (cada PC conecta su Gmail). */
+let ROBOT={on:false,drive:false,email:'',sesion:false};
+let _robotListo=null;
+function esModoRobot(){ return !!(ROBOT.on && ROBOT.drive); }
+async function initRobot(){
+  try{
+    const r=await fetch('/api/config',{cache:'no-store'});
+    if(!r.ok) throw new Error('config ' + r.status);
+    const j=await r.json();
+    if(!j || !j.robot) return;
+    ROBOT.on=true; ROBOT.drive=!!j.drive; ROBOT.sesion=!!j.tieneSesion;
+    if(ROBOT.drive){
+      driveOn=true;
+      if(j.tieneSesion){ try{ await fetchEmail(); }catch(e){} }
+      updateDriveUI();
+      /* El enlace de "traer usuarios" ya no hace falta: el servidor los valida. */
+      const lt=$('#lnkTraerUsuarios'); if(lt) lt.style.display='none';
+    }
+    /* Si el servidor ya no reconoce la sesion (cookie vencida), se pide entrar otra vez. */
+    if(j.login && !j.tieneSesion && localStorage.getItem('archivo_digital_sesion')){
+      localStorage.removeItem('archivo_digital_sesion');
+      const a=$('#app'), l=$('#loginScreen');
+      if(a)a.style.display='none'; if(l)l.style.display='flex';
+      const e=$('#loginErr'); if(e)e.textContent='Tu sesion vencio por seguridad. Vuelve a ingresar.';
+    }
+  }catch(e){
+    /* El servidor no responde: se avisa y NO se deja entrar (nada de modo local). */
+    if(esEnlacePublico()){
+      const e1=$('#loginErr');
+      if(e1) e1.textContent='Sin conexión con el servidor. Revisa tu internet y recarga la página para entrar.';
+    }
+  }
+}
+let _avisoSesion=false;
+function sesionVencida(){
+  if(_avisoSesion) return; _avisoSesion=true;
+  localStorage.removeItem('archivo_digital_sesion');
+  currentUser=null;
+  const a=$('#app'), l=$('#loginScreen');
+  if(a)a.style.display='none'; if(l)l.style.display='flex';
+  const e=$('#loginErr'); if(e)e.textContent='La sesion vencio por seguridad. Vuelve a ingresar.';
+  setTimeout(function(){_avisoSesion=false;},5000);
+}
+
 /* ================= GOOGLE DRIVE ================= */
 const GCLIENT_ID='523064756999-mgtbvhnh32puucqh13canqn67lq4dogn.apps.googleusercontent.com';
 const ADMIN_EMAIL='facturacionevnto2026@gmail.com'; /* correo FIJO del Drive del hospital */
@@ -2225,12 +2318,30 @@ async function getToken(interactive){
 }
 async function fetchEmail(){
   try{
+    if(esModoRobot()){
+      const rr=await fetch('/gapi/oauth2/v3/userinfo',{credentials:'same-origin',cache:'no-store'});
+      if(rr.ok){const jj=await rr.json(); if(jj && jj.email) gEmail=jj.email;}
+      return;
+    }
     const r=await fetch('https://www.googleapis.com/oauth2/v3/userinfo',{headers:{Authorization:'Bearer '+gToken}});
     if(r.ok){const j=await r.json();gEmail=j.email||null;}
   }catch(e){}
 }
 async function conectarDrive(){
   if(currentUser && !currentUser.master){toast('🔒 Solo el ADMINISTRADOR puede conectar o cambiar la cuenta de Google Drive.');return;}
+  if(esModoRobot()){
+    driveOn=true; updateDriveUI();
+    try{ await fetchEmail(); }catch(e){}
+    updateDriveUI();
+    toast('✅ Drive conectado por el servidor'+(gEmail?' ('+gEmail+')':'')+'. No hace falta Gmail en este equipo.');
+    try{
+      const n=await descargarUsuariosDeDrive();
+      if(typeof renderUsuarios==='function'){try{renderUsuarios();}catch(e){}}
+      if(n) toast('👥 '+n+' usuario(s) traidos de la nube.');
+    }catch(e){}
+    sincronizarBusquedaConDrive(true).catch(function(){});
+    return;
+  }
   try{
     await getToken(true);
     await fetchEmail();
@@ -2249,6 +2360,12 @@ function updateDriveUI(){
   const b=$('#btnConectarDrive'),s=$('#driveStatus');
   const av=$('#busqDriveAviso'); if(av)av.style.display=driveOn?'none':'';
   if(!b||!s)return;
+  if(esModoRobot()){
+    b.textContent='☁️ Drive del servidor (activo)';
+    s.textContent='Conectado por el servidor'+(gEmail?': '+gEmail:'');
+    s.style.color='#7fe39a';s.style.borderColor='var(--green)';
+    return;
+  }
   if(driveOn){
     b.textContent='☁️ Reconectar Google Drive';
     s.textContent='Conectado'+(gEmail?': '+gEmail:'');
@@ -2258,6 +2375,7 @@ function updateDriveUI(){
   else{b.textContent='☁️ Conectar con Google Drive';s.textContent='No conectado';s.style.color='';s.style.borderColor='';}
 }
 async function validToken(){
+  if(esModoRobot()) return 'robot';
   if(gToken && Date.now()<gTokenExp) return gToken;
   /* Token vencido/ausente: NO abrimos el popup de Google en segundo plano
      (eso dejaba la ventanita blanca "about:blank" pegada al frente).
@@ -2275,9 +2393,17 @@ async function validToken(){
   return t;
 }
 async function driveFetch(url,opts){
-  const t=await validToken();
   opts=Object.assign({},opts||{});
-  opts.headers=Object.assign({},opts.headers||{}, {Authorization:'Bearer '+t});
+  const robot=esModoRobot();
+  if(robot){
+    /* El servidor pone la llave de Google: el navegador no pide permisos. */
+    if(url.indexOf('https://www.googleapis.com/')===0) url='/gapi/'+url.slice('https://www.googleapis.com/'.length);
+    opts.credentials='same-origin';
+    if(opts.headers){ opts.headers=Object.assign({},opts.headers); delete opts.headers.Authorization; delete opts.headers.authorization; }
+  }else{
+    const t=await validToken();
+    opts.headers=Object.assign({},opts.headers||{}, {Authorization:'Bearer '+t});
+  }
   const read=!opts.method || opts.method==='GET';
   for(let attempt=0; ;attempt++){
     const controller=new AbortController();
@@ -2286,6 +2412,7 @@ async function driveFetch(url,opts){
     try{r=await fetch(url,Object.assign({},opts,{signal:controller.signal,cache:'no-store'}));}
     finally{clearTimeout(timeout);}
     if(r.ok) return r;
+    if(robot && r.status===401){ sesionVencida(); throw new Error('La sesion del servidor vencio. Vuelve a entrar.'); }
     if(read && attempt<2 && (r.status===429 || r.status>=500)){
       await new Promise(resolve=>setTimeout(resolve,1000*Math.pow(2,attempt)));
       continue;
@@ -2830,6 +2957,10 @@ async function crearCarpetasEnLote(lista){
 /* ---------- INIT ---------- */
 buildCards();
 updateDriveUI();
+/* En un enlace publico no se muestra el atajo de "traer usuarios":
+   el servidor es el que valida. */
+if(esEnlacePublico()){ const _lt=$('#lnkTraerUsuarios'); if(_lt) _lt.style.display='none'; }
+_robotListo=initRobot();
 initDrive();
 if($('#btnConectarDrive'))$('#btnConectarDrive').addEventListener('click',conectarDrive);
 updateStatus();
@@ -2837,7 +2968,10 @@ dedupeLotes();
 actualizarTotal();
 seedIps();
 syncNitFromIps();
-(function restoreSesion(){
+(async function restoreSesion(){
+  if(_robotListo){ try{ await _robotListo; }catch(e){} }
+  /* Enlace publico: si el servidor no reconoce la sesion (cookie), se pide entrar. */
+  if(ROBOT.on && !ROBOT.sesion){ $('#loginUser').focus(); return; }
   try{
     const s=JSON.parse(localStorage.getItem('archivo_digital_sesion')||'null');
     if(s && s.user){

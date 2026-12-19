@@ -208,7 +208,9 @@ async function buscarArchivoPorNombre(nombre, carpetaId) {
  * o null si no existe / no es JSON válido.
  */
 async function leerJsonDeDrive(nombre, carpetaId) {
-  const fileId = await buscarArchivoPorNombre(nombre, carpetaId);
+  const fileId = (carpetaId === 'GLOBAL')
+    ? await buscarArchivoGlobal(nombre)
+    : await buscarArchivoPorNombre(nombre, carpetaId);
   if (!fileId) return null;
   const drive = getDriveClient();
   const res = await drive.files.get(
@@ -343,4 +345,58 @@ async function asegurarCarpeta(nombre, parentId) {
   return res.data.id;
 }
 
-module.exports = { subirArchivoADrive, getDriveClient, buscarArchivoPorNombre, leerJsonDeDrive, guardarJsonEnDrive, renombrarArchivoEnDrive, eliminarArchivoDeDrive, descargarArchivoDeDrive, listarArchivosDeDrive, asegurarCarpeta };
+/**
+ * Devuelve un token de acceso (Bearer) listo para usar, con su vencimiento.
+ * Lo usa el servidor para pasarle a la app las llamadas de Drive (/gapi).
+ * @returns {Promise<{token:string, exp:number}>}
+ */
+async function obtenerTokenDeAcceso() {
+  const id = process.env.GOOGLE_OAUTH_CLIENT_ID;
+  const secret = process.env.GOOGLE_OAUTH_CLIENT_SECRET;
+  const refresh = process.env.GOOGLE_OAUTH_REFRESH_TOKEN;
+  if (id && secret && refresh) {
+    const oauth2 = new google.auth.OAuth2(id, secret);
+    oauth2.setCredentials({ refresh_token: refresh });
+    const r = await oauth2.getAccessToken();
+    const vence = (r && r.res && r.res.data && r.res.data.expiry_date)
+      ? Number(r.res.data.expiry_date) : (Date.now() + 3000000);
+    if (!r || !r.token) throw new Error('Google no entrego token de acceso.');
+    return { token: r.token, exp: vence };
+  }
+  const clientEmail = process.env.GOOGLE_CLIENT_EMAIL;
+  let privateKey = process.env.GOOGLE_PRIVATE_KEY;
+  if (clientEmail && privateKey) {
+    privateKey = privateKey.replace(/\\n/g, '\n');
+    const jwt = new google.auth.JWT({
+      email: clientEmail, key: privateKey,
+      scopes: ['https://www.googleapis.com/auth/drive'],
+    });
+    const r = await jwt.authorize();
+    if (!r || !r.access_token) throw new Error('Google no entrego token de acceso.');
+    return { token: r.access_token, exp: Number(r.expiry_date) || (Date.now() + 3000000) };
+  }
+  throw new Error('Faltan credenciales de Google en el servidor (GOOGLE_OAUTH_CLIENT_ID / CLIENT_SECRET / REFRESH_TOKEN).');
+}
+
+/**
+ * Busca UN archivo por nombre exacto en TODO el Drive (sin limitar a una
+ * carpeta). Se usa para leer USUARIOS_ARCHIVO_DIGITAL.json, que la app guarda
+ * dentro de la carpeta de trabajo.
+ */
+async function buscarArchivoGlobal(nombre) {
+  const drive = getDriveClient();
+  const safe = String(nombre).replace(/'/g, "\\'");
+  const res = await drive.files.list({
+    q: "name = '" + safe + "' and trashed = false",
+    fields: 'files(id, name, modifiedTime)',
+    orderBy: 'modifiedTime desc',
+    pageSize: 10,
+    spaces: 'drive',
+    supportsAllDrives: true,
+    includeItemsFromAllDrives: true,
+  });
+  const files = (res.data && res.data.files) || [];
+  return files.length ? files[0].id : null;
+}
+
+module.exports = { subirArchivoADrive, getDriveClient, buscarArchivoPorNombre, leerJsonDeDrive, guardarJsonEnDrive, renombrarArchivoEnDrive, eliminarArchivoDeDrive, descargarArchivoDeDrive, listarArchivosDeDrive, asegurarCarpeta, obtenerTokenDeAcceso, buscarArchivoGlobal };

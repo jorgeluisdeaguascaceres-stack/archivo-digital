@@ -1,0 +1,56 @@
+================================================================
+  NEXUSMED · CIERRE DEL ACCESO  ("que siempre pida usuario y clave")
+================================================================
+
+QUE PASABA (el problema de la captura)
+--------------------------------------
+La app intentaba conectarse a la nube (Supabase). Si en 6 segundos no
+respondía, se pasaba a "modo local" y, como ese navegador no tenía usuarios,
+mostraba "Crear usuario maestro". Cualquiera que abriera el link en un equipo
+nuevo podía crearse su propio sistema y quedarse dentro.
+
+QUE SE CAMBIO (2 archivos: app.js y nube.js)
+--------------------------------------------
+1) En un enlace publico (http/https) NUNCA se arranca en modo local.
+   Si la nube no responde, sale una pantalla:
+      "Sin conexion con el servidor"  +  boton Reintentar
+   y NO se muestra ni el login ni el alta de maestro.
+2) La nube ahora avisa si respondio de verdad (antes, si fallaba, igual
+   arrancaba). Se espera hasta 10 segundos.
+3) "Crear usuario maestro" quedo deshabilitado en el link publico.
+   Solo se puede usar en el equipo del administrador (abriendo el sistema
+   localmente) o con  ?instalacion=1  y la nube vacia.
+4) Si la nube responde pero no hay usuarios, se muestra el login con el
+   aviso "El sistema todavia no esta configurado..." (sin boton de alta).
+
+COMO APLICARLO (5 minutos)
+--------------------------
+1) En tu repositorio de GitHub, reemplaza estos dos archivos por los de
+   esta carpeta:   app.js   y   nube.js
+   (no hay que tocar index.html ni styles.css)
+2) Commit changes.
+3) En Render: "Manual Deploy" -> "Deploy latest commit" (o espera el
+   despliegue automatico).
+4) Abre el link en una ventana de incognito y comprueba:
+   - Si todo esta bien: sale SOLO el login (usuario y contrasena).
+   - Si apagas el internet o la nube no responde: sale
+     "Sin conexion con el servidor" con Reintentar. Nunca "Crear maestro".
+
+SI ALGUNA VEZ HAY QUE CREAR EL MAESTRO DE CERO
+----------------------------------------------
+Solo en el equipo del administrador y con la nube vacia:
+   https://TU-LINK.onrender.com/?instalacion=1
+Crealo y luego quita ese parametro. En el link normal ese boton no aparece.
+
+IMPORTANTE
+----------
+Estos dos archivos se descargaron de tu sitio publicado hoy y se les aplico
+el cambio. Si tu repositorio tiene una version mas nueva que la publicada,
+mandame esos archivos y te paso el parche sobre ellos (no los mezcles).
+
+RECOMENDACION DE SEGURIDAD (aparte)
+-----------------------------------
+La lista de usuarios (con las claves cifradas) se guarda en Supabase y la
+clave "anon" va en el navegador. Cualquiera que lea el codigo podria leer la
+tabla app_state. Lo ideal a futuro: activar RLS en Supabase y mover el login
+a un servidor. Si quieres, lo dejamos preparado.

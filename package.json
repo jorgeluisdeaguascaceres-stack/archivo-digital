@@ -1,7 +1,7 @@
 {
-  "name": "archivo-digital-robot",
-  "version": "1.0.0",
-  "description": "Robot servidor independiente de ARCHIVO DIGITAL: guarda soportes y datos compartidos en Google Drive (15 GB) para que ningun PC tenga que iniciar sesion con Gmail.",
+  "name": "archivo-digital",
+  "version": "2.0.0",
+  "description": "ARCHIVO DIGITAL: app web + robot de Google Drive en un solo servicio. Un link para cualquier navegador y cualquier equipo.",
   "main": "server.js",
   "type": "commonjs",
   "scripts": {
