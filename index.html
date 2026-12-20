@@ -1631,6 +1631,11 @@ const EPS_PLANTILLAS={
     carpetas:'XML + SOPORTES',
     hint:'Estructura normal: <b>XML</b> (una subcarpeta por factura con su .json y .xml) y <b>SOPORTES</b> (una subcarpeta por factura con sus PDF).'
   },
+  NUEVAEPS:{
+    nombre:'NUEVA EPS',
+    carpetas:'XML + SOPORTES',
+    hint:'Estructura Nueva EPS: <b>XML</b> (una subcarpeta por factura con el .json revisado y el .xml) y <b>SOPORTES</b> (una subcarpeta por factura con sus PDF). En el JSON se conserva <b>numAutorizacion solo en la consulta 890701</b>; en los demás servicios queda <b>null</b>.'
+  },
   MUTUALSER:{
     nombre:'MUTUAL SER',
     carpetas:'MINISTERIO + FE + JSON + SOPORTES',
@@ -1661,8 +1666,53 @@ function normalizarNumAutorizacion(texto){
   const out=String(texto||'').replace(RE_NUMAUT,(m,p1)=>{ n++; return '"numAutorizacion": null'; });
   return {texto:out,cambios:n};
 }
+/* ===== REGLA NUEVA EPS =====
+   Solo la CONSULTA DE URGENCIA (codConsulta 890701) conserva su autorizacion.
+   Cualquier otro "numAutorizacion" queda null. Se reemplaza solo el valor:
+   el resto del JSON se conserva tal como vino. */
+const RE_NUMAUT_NVA=/("numAutorizacion"\s*:\s*)("(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?|null|true|false)/gi;
+function revisarAutorizacionNuevaEPS(texto,factura){
+  let o; try{o=JSON.parse(String(texto).replace(/^\uFEFF/,''));}catch(e){throw new Error('JSON de la factura '+factura+' ilegible: '+(e.message||e));}
+  const decisiones=[],invalidas=[],faltantes=[];let conservadas=0,anuladas=0;
+  function decidir(v,esUrgencia,tipo){
+    if(!esUrgencia){ if(v!==null){anuladas++;} decisiones.push(null); return; }
+    const valor=(v==null?'':String(v).trim());
+    if(!valor){ faltantes.push({factura,tipo,valor:''}); decisiones.push(null); return; }
+    if(/^\d{9}$/.test(valor)){ conservadas++; decisiones.push(valor); return; }
+    invalidas.push({factura,tipo,valor}); anuladas++; decisiones.push(null);
+  }
+  (function rec(v,ctx){
+    if(Array.isArray(v)){ v.forEach(x=>rec(x,ctx)); return; }
+    if(!v||typeof v!=='object') return;
+    const tipo=ctx&&ctx.tipo;
+    const esUrgencia = tipo==='consultas' && String(v.codConsulta==null?'':v.codConsulta).trim()==='890701';
+    Object.keys(v).forEach(k=>{
+      if(k==='numAutorizacion'){ decidir(v[k],esUrgencia,tipo); return; }
+      let next=ctx;
+      if(Array.isArray(v[k])) next={tipo:k};
+      rec(v[k],next);
+    });
+  })(o,{tipo:null});
+  const coincidencias=String(texto).match(RE_NUMAUT_NVA)||[];
+  if(coincidencias.length!==decisiones.length) throw new Error('Factura '+factura+': estructura de numAutorizacion inesperada. No se modifico el JSON.');
+  let i=0;
+  const out=String(texto).replace(RE_NUMAUT_NVA,(m,pref)=>pref+JSON.stringify(decisiones[i++]));
+  if(i!==decisiones.length) throw new Error('Factura '+factura+': no se pudo revisar el JSON completo.');
+  return {texto:out,conservadas,anuladas,invalidas,faltantes,total:decisiones.length};
+}
 function actualizarInfoEps(){
   const info=$('#valEpsInfo'); if(!info) return;
+  if(epsActual()==='NUEVAEPS'){
+    let cons=0,anu=0,err=0,inv=0,falt=0;
+    try{
+      (VAL&&VAL.archivos?VAL.archivos:[]).forEach(a=>{
+        if(a.ext!=='json')return;
+        try{const r=revisarAutorizacionNuevaEPS(a.texto,a.name);cons+=r.conservadas;anu+=r.anuladas;inv+=r.invalidas.length;falt+=r.faltantes.length;}catch(e){err++;}
+      });
+    }catch(e){}
+    info.innerHTML='🔎 Se conservará la autorización de la <b>consulta 890701</b> ('+cons+') y se pondrá <b>null</b> en '+anu+' servicio(s).'+(inv?' <b style="color:#ffc48a">'+inv+' autorización(es) de urgencia con formato distinto a 9 dígitos se anularán y se reportarán.</b>':'')+(falt?' <b style="color:#ffc48a">'+falt+' consulta(s) 890701 sin autorización.</b>':'')+(err?' <b style="color:#ffb4b4">'+err+' JSON ilegible(s).</b>':'');
+    return;
+  }
   if(epsActual()!=='MUTUALSER'){ info.innerHTML=''; return; }
   let n=0,arch=0;
   try{
@@ -1879,7 +1929,7 @@ async function valDescargarZip(){
   bz.disabled=true; bz.innerHTML='<i class="fas fa-spinner fa-spin"></i> Preparando…';
   const zip=new JSZip();
   const root=null; // La descarga busca por identidad y solo lee Drive.
-  let nXml=0,nPdf=0,fallos=0;
+  let nXml=0,nPdf=0,fallos=0,revNueva=null;
   try{
     if(eps==='MUTUALSER'){
       const r=await valZipMutualSer(zip,facturas,lotes,nit,root,est);
@@ -1888,6 +1938,27 @@ async function valDescargarZip(){
       if(r.sinCarpeta) toast('⚠️ '+r.sinCarpeta+' factura(s) sin carpeta en Drive: revisa que estén subidos.');
       if(r.sinFev) setTimeout(()=>toast('⚠️ '+r.sinFev+' factura(s) sin PDF FEV: el ZIP de FE quedó solo con el XML.'),1600);
       if(r.sinSop) setTimeout(()=>toast('⚠️ '+r.sinSop+' factura(s) sin soportes PDF en Drive.'),3000);
+    }else if(eps==='NUEVAEPS'){
+      const fXML=zip.folder('XML'); const fSOP=zip.folder('SOPORTES');
+      revNueva={conservadas:0,anuladas:0,invalidas:[],faltantes:[]};
+      for(let i=0;i<facturas.length;i++){
+        const n=facturas[i];
+        est.innerHTML='<span style="color:#9fd3f0">Revisando y preparando factura '+(i+1)+' de '+facturas.length+' ('+valEsc(n)+')…</span>';
+        await new Promise(r=>setTimeout(r,0));
+        const g=VAL.porFactura[n];
+        const base='FEV_'+nit+'_'+n;
+        const jn=revisarAutorizacionNuevaEPS(g.json.texto,n);
+        revNueva.conservadas+=jn.conservadas;revNueva.anuladas+=jn.anuladas;
+        revNueva.invalidas.push(...jn.invalidas);revNueva.faltantes.push(...jn.faltantes);
+        const sx=fXML.folder(n);
+        sx.file(base+'.json',jn.texto);
+        sx.file(base+'.xml',g.xml.texto);
+        nXml++;
+        const ss=fSOP.folder(n);
+        const sop=await valTraerSoportes(n,null,root);
+        if(sop.error||!sop.files.length)throw new Error(sop.error||('Sin PDF para '+n));
+        for(const f of sop.files){ss.file(f.name,f.bytes);nPdf++;}
+      }
     }else{
       const fXML=zip.folder('XML'); const fSOP=zip.folder('SOPORTES');
       for(let i=0;i<facturas.length;i++){
@@ -1906,7 +1977,17 @@ async function valDescargarZip(){
     est.innerHTML='<span style="color:#9fd3f0">Generando ZIP… unos segundos.</span>';
     const blob=await zip.generateAsync({type:'blob'});
     const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='CuentaCobro_'+String(cuenta.num).replace(/[^\w.-]/g,'_')+'_'+eps+'.zip'; a.click();
-    toast('✅ ZIP listo ('+(eps==='MUTUALSER'?'MUTUAL SER':'OTRAS EPS')+'): '+nXml+' factura(s), '+nPdf+' PDF'+(fallos?(' · ⚠ '+fallos+' no bajaron'):'')+'.');
+    const nombreEps=eps==='MUTUALSER'?'MUTUAL SER':(eps==='NUEVAEPS'?'NUEVA EPS':'OTRAS EPS');
+    const extraNueva=revNueva?(' · 🔎 890701: '+revNueva.conservadas+' conservada(s), '+revNueva.anuladas+' en null'):'';
+    toast('✅ ZIP listo ('+nombreEps+'): '+nXml+' factura(s), '+nPdf+' PDF'+(fallos?(' · ⚠ '+fallos+' no bajaron'):'')+extraNueva+'.');
+    if(revNueva){
+      if(revNueva.invalidas.length||revNueva.faltantes.length){
+        const lineas=[];
+        revNueva.invalidas.slice(0,30).forEach(x=>lineas.push('• '+valEsc(x.factura)+' — consulta 890701 con autorización "'+valEsc(x.valor)+'" (no tiene 9 dígitos): se dejó null.'));
+        revNueva.faltantes.slice(0,30).forEach(x=>lineas.push('• '+valEsc(x.factura)+' — consulta 890701 SIN número de autorización.'));
+        await uiAlert('Revisar autorizaciones de NUEVA EPS','<div style="text-align:left;max-height:280px;overflow:auto">'+lineas.join('<br>')+'</div>');
+      }
+    }
     est.innerHTML='<span style="color:#7ee2a8">✔ Listo. Revisa tu carpeta de Descargas.</span>';
   }catch(err){ toast('❌ No se pudo generar el ZIP: '+(err.message||err)); est.innerHTML='<span style="color:#ffb4b4">Error al generar el ZIP.</span>'; }
   finally{ bz.disabled=false; bz.innerHTML=t0; }
